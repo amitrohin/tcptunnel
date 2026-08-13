@@ -59,11 +59,10 @@
 
 .SUFFIXES:
 
-OSNAME = $(shell uname -s | tr '[:upper:]' '[:lower:]')
+OSNAME := $(shell uname -s | tr '[:upper:]' '[:lower:]')
 
-PROG = tapnet
-SRCS = foo.c io.c tapnet.c tuntap.c
-
+PROG := tcptunnel
+SRCS := foo.c io.c tuntap.c
 ifeq ($(OSNAME),linux)
     SRCS += tuntap_linux.c
 else ifeq ($(OSNAME),freebsd)
@@ -71,16 +70,18 @@ else ifeq ($(OSNAME),freebsd)
 else
     $(error Unsupported OS: $(OSNAME))
 endif
+SRCS += main.c
 
-CFLAGS = -g -O0 -pipe
+CFLAGS := -g -march=native -O2 -pipe
 CFLAGS += -Wall
 #CFLAGS += -Wextra
 #CFLAGS += -Werror
+CFLAGS += -fvisibility=hidden
 
-PREFIX = /usr/local
+PREFIX := /usr/local
 BINDIR ?= $(PREFIX)/bin
-OBJS = $(SRCS:%.c=%.o)
-DEPS = $(SRCS:%.c=%.d)
+OBJS := $(SRCS:%.c=%.o)
+DEPS := $(SRCS:%.c=%.d)
 
 uid := $(shell id -u)
 sudo := $(if $(filter-out 0,$(uid)),sudo)

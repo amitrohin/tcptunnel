@@ -114,7 +114,7 @@ int main(int argc, char *argv[]) {
     if (!tmpfp)
         egoto2(E0, errno, "fmemopen()");
 
-    tun_fd = tun_open(tun_ifno, TUN_MODE_ETHERNET, tun_ifname,
+    tun_fd = tuntap_open(tun_ifno, TUNTAP_MODE_ETHERNET, tun_ifname,
         sizeof tun_ifname);
     sa.sin_family = AF_INET;
     do {
