@@ -24,10 +24,13 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <pthread.h>
 
 #include "foo.h"
 #include "tuntap.h"
 #include "io.h"
+#include "ios_thread.h"
 
 static char const *progname, *hostname;
 static char hostname_buf[64];
@@ -57,10 +60,13 @@ static __attribute__((noreturn)) void usage(int exitcode) {
     exit(exitcode);
 }
 
-static sig_atomic_t do_exit = 0;
+static volatile _Atomic(int) do_exit = ATOMIC_VAR_INIT(0);
 static void sigexit_handler(int signo) {
-    do_exit = 1;
+    atomic_store(&do_exit, 1);
 }
+
+static pthread_t tid_tun, tid_tcp;
+static int tid_tun_valid, tid_tcp_valid;
 
 int main(int argc, char *argv[]) {
     log_fp = stderr;
@@ -174,17 +180,17 @@ int main(int argc, char *argv[]) {
     dlog("tun_fd=%d, net_fd=%d\n", tun_fd, net_fd);
 
 
-    struct iod iod_tun = {
+    _Alignas(64) struct iod iod_tun = {
         .type = IOD_TUN,
         .fd = tun_fd,
         .flags = IOD_R|IOD_W,
     };
-    struct iod iod_tcp = {
+    _Alignas(64) struct iod iod_tcp = {
         .type = IOD_TCP,
         .fd = net_fd,
         .flags = IOD_R|IOD_W,
     };
-    struct ios ios_tun = {
+    _Alignas(64) struct ios ios_tun = {
         .iod = {&iod_tun, &iod_tcp},
         .iob = {
             .iofrq = TAILQ_HEAD_INITIALIZER(ios_tun.iob.iofrq),
@@ -193,7 +199,7 @@ int main(int argc, char *argv[]) {
             .mem = {0},
         },
     };
-    struct ios ios_tcp = {
+    _Alignas(64) struct ios ios_tcp = {
         .iod = {&iod_tcp, &iod_tun},
         .iob = {
             .iofrq = TAILQ_HEAD_INITIALIZER(ios_tcp.iob.iofrq),
@@ -202,292 +208,56 @@ int main(int argc, char *argv[]) {
             .mem = {0},
         },
     };
-    struct ios *const ios[2] = {&ios_tun, &ios_tcp};
-    fd_set rfds, wfds;
-    struct timeval tv, *tvp;
 
-    int max, nfd;
-    for (;;) {
-        dlog("===>>> Новая итерация.");
-        max = -1;
-        FD_ZERO(&rfds);
-        FD_ZERO(&wfds);
-        for (int i = 0; i < (int)(sizeof ios/sizeof ios[0]); i++) {
-            dprintf("ios[%d] -> ", i);
-            ios_dump(ios[i], 0, "\n");
+    struct ios_thread_args iothr_args_tun = {
+        .ios = &ios_tun, .do_exit = &do_exit,
+    };
+    if (pthread_create(&tid_tun, NULL, ios_thread, &iothr_args_tun))
+        egoto2(E0, errno, "pthread_create()");
+    tid_tun_valid = 1;
 
-            if (ios[i]->iod[0]->flags & IOD_R) {
-                if (ios[i]->iod[1]->flags & IOD_W) {
-                    if (!(ios[i]->iob.flags & IOB_NOFREEMEM)) {
-                        FD_SET(ios[i]->iod[0]->fd, &rfds);
-                        if (max < ios[i]->iod[0]->fd)
-                            max = ios[i]->iod[0]->fd;
-                    }
-                }
-            }
-            if (ios[i]->iod[1]->flags & IOD_W) {
-                if (ios[i]->iob.iofrq_len) {
-                    struct iofr *p = TAILQ_FIRST(&ios[i]->iob.iofrq);
-                    assert(p);
-                    switch (p->iofr_state) {
-                        case IOFR_NEW:
-                            abort();
-                        case IOFR_RECEIVING_HDR:
-                        case IOFR_RECEIVING:
-                            break;
-                        case IOFR_RECEIVED:
-                            abort();
-                        case IOFR_READY:
-                        case IOFR_SENDING:
-                            FD_SET(ios[i]->iod[1]->fd, &wfds);
-                            if (max < ios[i]->iod[1]->fd)
-                                max = ios[i]->iod[1]->fd;
-                            break;
-                        case IOFR_SENT:
-                            abort();
-                        default:
-                            abort();
-                    }
-                }
-            }
-        }
-        if (max == -1)
-            break;
-        {
-            char const *sep;
-            fmemopen_ex_reset(&tmpfmemctl);
-            fprintf(tmpfp, "select(%d, rfds={", max + 1);
-            sep = "";
-            for (int i = 0; i < max + 1; i++)
-                if (FD_ISSET(i, &rfds)) {
-                    fprintf(tmpfp, "%s%d", sep, i);
-                    sep = ",";
-                }
-            fprintf(tmpfp, "}, wfds={");
-            sep = "";
-            for (int i = 0; i < max + 1; i++)
-                if (FD_ISSET(i, &wfds)) {
-                    fprintf(tmpfp, "%s%d", sep, i);
-                    sep = ",";
-                }
-            fprintf(tmpfp, "}, 0, 0)");
-            dlog("--> %s", tmpbuf);
-        }
-        tvp = NULL;
-        if (do_exit) {
-            tv.tv_sec = 3;
-            tv.tv_usec = 0;
-            tvp = &tv;
-        }
-        nfd = select(max + 1, &rfds, &wfds, NULL, tvp);
-        {
-            char const *sep;
-            fmemopen_ex_reset(&tmpfmemctl);
-            fprintf(tmpfp, "select(%d, rfds={", max + 1);
-            sep = "";
-            for (int i = 0; i < max + 1; i++)
-                if (FD_ISSET(i, &rfds)) {
-                    fprintf(tmpfp, "%s%d", sep, i);
-                    sep = ",";
-                }
-            fprintf(tmpfp, "}, wfds={");
-            sep = "";
-            for (int i = 0; i < max + 1; i++)
-                if (FD_ISSET(i, &wfds)) {
-                    fprintf(tmpfp, "%s%d", sep, i);
-                    sep = ",";
-                }
-            fprintf(tmpfp, "}, 0, 0): nfd=%d", nfd);
-            dlog("--> %s", tmpbuf);
-        }
-        if (nfd < 0) {
-            if (errno == EINTR) {
-                do_exit = 1;
-                for (int i = 0; i < (int)(sizeof ios/sizeof ios[0]); i++)
-                    for (int k = 0; k < 2; k++) {
-                        if (!(ios[i]->iod[k]->flags & IOD_R))
-                            continue;
-                        if (iod_shutdown(ios[i]->iod[k], SHUT_RD)) {
-                            ios[i]->iod[k]->flags &= ~IOD_R;
-                            elog2(errno, "iod_shutdown(SHUT_RD): iod={type=%s,fd=%d,flags=%d}",
-                                iod_strtype_map[ios[i]->iod[k]->type],
-                                ios[i]->iod[k]->fd, ios[i]->iod[k]->flags);
-                        }
-                    }
-                continue;
-            }
-            egoto2(E0, errno, "select()");
-        }
-        if (!nfd) {
-            if (do_exit) {
-                dlog("Таймаут при завершении, выходим принудительно.");
-                break;
-            }
-            continue;
-        }
-        for (int i = 0; i < (int)(sizeof ios/sizeof ios[0]); i++)
-            if (FD_ISSET(ios[i]->iod[1]->fd, &wfds)) {
-                while (1) {
-                    struct iofr *p;
-                    int bw;
+    struct ios_thread_args iothr_args_tcp = {
+        .ios = &ios_tcp, .do_exit = &do_exit,
+    };
+    if (pthread_create(&tid_tcp, NULL, ios_thread, &iothr_args_tcp))
+        egoto2(E0, errno, "pthread_create()");
+    tid_tcp_valid = 1;
 
-                    bw = ios_write(ios[i], &p);
-                    if (bw < 0)
-                        dlog2(errno, "ios_write(): [%d] -> %d", i, bw);
-                    else
-                        dlog("ios_write(): [%d] -> %d", i, bw);
-                    dprintf("ios[%d] -> ", i);
-                    ios_dump(ios[i], 0, "\n");
 
-                    if (bw < 0) {
-                        if (errno == EAGAIN)
-                            break;
-                        if (errno == EINTR) {
-                            do_exit = 1;
-                            for (int k = 0; k < 2; k++)
-                                if (iod_shutdown(ios[i]->iod[k], SHUT_RD)) {
-                                    ios[i]->iod[k]->flags &= ~IOD_R;
-                                    elog2(errno, "iod_shutdown(SHUT_RD): iod={type=%s,fd=%d,flags=%d}",
-                                        iod_strtype_map[ios[i]->iod[k]->type],
-                                        ios[i]->iod[k]->fd, ios[i]->iod[k]->flags);
-                                }
-                            iob_free_head(&ios[i]->iob);
-                            break;
-                        }
-                        if (errno == EPIPE) {
-                            ios[i]->iod[1]->flags &= ~IOD_W;
-                            if (iod_shutdown(ios[i]->iod[0], SHUT_RD)) {
-                                ios[i]->iod[0]->flags &= ~IOD_R;
-                                elog2(errno, "iod_shutdown(SHUT_RD): iod={type=%s,fd=%d,flags=%d}",
-                                    iod_strtype_map[ios[i]->iod[0]->type],
-                                    ios[i]->iod[0]->fd, ios[i]->iod[0]->flags);
-                            }
-                            iob_free_all(&ios[i]->iob);
-                            break;    
-                        }
-                        iob_free_all(&ios[i]->iob);
-                        egoto2(E0, errno, "ios_write(): -> %d", ios[i]->iod[1]->fd);
-                    }
-                    if (!bw) {
-                        dlog("[%d]: {type=%s,fd=%d,flags=%d}: Нет данных для отправки.",
-                            i, iod_strtype_map[ios[i]->iod[1]->type],
-                            ios[i]->iod[1]->fd, ios[i]->iod[1]->flags);
-                        assert(!p);
-                        /* если нет данных для отправки и читающая сторона закрыта
-                         * мы тоже закрываем наш пишущий дескриптор.
-                         */
-                        if (!(ios[i]->iod[0]->flags & IOD_R)) {
-                            if (iod_shutdown(ios[i]->iod[1], SHUT_WR)) {
-                                ios[i]->iod[1]->flags &= ~IOD_W;
-                                elog2(errno, "iod_shutdown(SHUT_WR): iod={type=%s,fd=%d,flags=%d}",
-                                    iod_strtype_map[ios[i]->iod[1]->type],
-                                    ios[i]->iod[1]->fd, ios[i]->iod[1]->flags);
-                            }
-                        }
-                        break;
-                    }
-                    dlog("[%d]: fr_size=%d -> {type=%s,fd=%d,flags=%d}: Пакет отправлен.",
-                        i, bw, iod_strtype_map[ios[i]->iod[1]->type],
-                        ios[i]->iod[1]->fd, ios[i]->iod[1]->flags);
-                    assert(p);
-                    iob_free_head(&ios[i]->iob);
-                }
-            }
-        for (int i = 0; i < (int)(sizeof ios/sizeof ios[0]); i++)
-            if (FD_ISSET(ios[i]->iod[0]->fd, &rfds)) {
-                while (1) {
-                    struct iofr *p;
-                    int br;
-                    
-                    br = ios_read(ios[i], &p);
-                    if (br < 0)
-                        dlog2(errno, "ios_read(): [%d] <- %d", i, br);
-                    else
-                        dlog("ios_read(): [%d] <- %d", i, br);
-                    dprintf("ios[%d] -> ", i);
-                    ios_dump(ios[i], 0, "\n");
+    do {
+        int *tun_result, *tcp_result;
 
-                    if (br < 0) {
-                        if (errno == EAGAIN)
-                            break;
-                        if (errno == ENOSPC) {
-                            assert(!p);
-                            assert(ios[i]->iob.flags & IOB_NOFREEMEM);
-                            assert(ios[i]->iob.iofrq_len > 0);
-                            break;
-                        }
-                        if (errno == EINTR) {
-                            do_exit = 1;
-                            for (int k = 0; k < 2; k++)
-                                if (iod_shutdown(ios[i]->iod[k], SHUT_RD)) {
-                                    ios[i]->iod[k]->flags &= ~IOD_R;
-                                    elog2(errno, "iod_shutdown(SHUT_RD): {type=%s,fd=%d,flags=%d}",
-                                        iod_strtype_map[ios[i]->iod[k]->type],
-                                        ios[i]->iod[k]->fd, ios[i]->iod[k]->flags);
-                                }
-                            if (p)
-                                iob_free_tail(&ios[i]->iob);
-                            break;
-                        }
-                        ios[i]->iod[0]->flags &= ~IOD_R;
-                        dlog("ios_read(): {type=%s,fd=%d,flags=%d}: Закрываем на чтение.",
-                            iod_strtype_map[ios[i]->iod[0]->type], ios[i]->iod[0]->fd,
-                            ios[i]->iod[0]->flags);
-                        if (p)
-                            iob_free_tail(&ios[i]->iob);
-                        break;
-                    } 
-                    if (!br) {
-                        ios[i]->iod[0]->flags &= ~IOD_R;
-                        dlog("ios_read(): {type=%s,fd=%d,flags=%d}: Закрываем на чтение.",
-                            iod_strtype_map[ios[i]->iod[0]->type], ios[i]->iod[0]->fd,
-                            ios[i]->iod[0]->flags);
-                        if (iod_shutdown(ios[i]->iod[1], SHUT_RD)) {
-                            ios[i]->iod[1]->flags &= ~IOD_R;
-                            elog2(errno, "iod_shutdown(SHUT_RD): {type=%s,fd=%d,flags=%d}",
-                                iod_strtype_map[ios[i]->iod[1]->type], ios[i]->iod[1]->fd,
-                                ios[i]->iod[1]->flags);
-                        }
-                        if (p) {
-                            switch (p->iofr_state) {
-                                case IOFR_NEW:
-                                    abort();
-                                case IOFR_RECEIVING_HDR:
-                                case IOFR_RECEIVING:
-                                    iob_free_tail(&ios[i]->iob);
-                                    p = NULL;
-                                    break;
-                                case IOFR_RECEIVED:
-                                case IOFR_READY:
-                                case IOFR_SENDING:
-                                case IOFR_SENT:
-                                case IOFR_N:
-                                    abort();
-                            }
-                        }
-                        break;
-                    }
-                    dlog("[%d]: %d <- {type=%s,fd=%d,flags=%d}: Пакет получен.",
-                        i, br, iod_strtype_map[ios[i]->iod[0]->type], ios[i]->iod[0]->fd,
-                        ios[i]->iod[0]->flags);
-                    iob_shrink(&ios[i]->iob);
-                    assert(p);
-                    assert(p->iofr_state == IOFR_READY);
-                }
-            }
-    }
+        if (pthread_join(tid_tun, (void **)&tun_result))
+            egoto2(E0, errno, "pthread_join()");
+        tid_tun_valid = 0;
+        if (pthread_join(tid_tcp, (void **)&tcp_result))
+            egoto2(E0, errno, "pthread_join()");
+        tid_tcp_valid = 0;
+
+        if (tun_result == PTHREAD_CANCELED)
+            dlog("[thread tun2tcp] cancelled\n");
+        else
+            dlog("[thread tun2tcp] exit_code = %d\n", *tun_result);
+        if (tcp_result == PTHREAD_CANCELED)
+            dlog("[thread tcp2tun] cancelled\n");
+        else
+            dlog("[thread tcp2tun] exit_code = %d\n", *tcp_result);
+    } while (0);
 
     close(tun_fd);
     close(net_fd);
     dlog("EXIT_SUCCESS");
     return 0;
 
-E0: if (net_fd != -1)
+E0: 
+    if (net_fd != -1)
         close(net_fd);
     if (tun_fd != -1)
         close(tun_fd);
-    if (tmpfp)
-        fclose(tmpfp);
+    if (tid_tun_valid)
+        pthread_join(tid_tun, NULL);
+    if (tid_tcp_valid)
+        pthread_join(tid_tcp, NULL);
     dlog("EXIT_FAILURE");
     return 1;
 }

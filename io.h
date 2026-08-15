@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <sys/uio.h>
 #include <arpa/inet.h>
+#include <stdatomic.h>
 
 #include "queue.h"
 
@@ -87,7 +88,7 @@ static inline char const *iod_strtype(enum iod_type t) {
 struct iod {
     enum iod_type type;
     int fd;
-    int flags;
+    _Atomic(int) flags;
 };
 int iod_read(struct iod *restrict iod, char *restrict buf, int n);
 int iod_readv(struct iod *restrict iod, struct iovec *restrict iov, int niov);
