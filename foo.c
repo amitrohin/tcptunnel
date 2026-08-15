@@ -8,6 +8,7 @@
 
 #include "foo.h"
 
+__thread char *thread_name = NULL;
 int log_primask = LOG_UPTO(LOG_WARNING);
 FILE *log_fp = NULL; 
 

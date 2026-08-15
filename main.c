@@ -60,15 +60,21 @@ static __attribute__((noreturn)) void usage(int exitcode) {
     exit(exitcode);
 }
 
-static volatile _Atomic(int) do_exit = ATOMIC_VAR_INIT(0);
+static int exit_fd[2] = {-1, -1};
 static void sigexit_handler(int signo) {
-    atomic_store(&do_exit, 1);
+    if (exit_fd[1] != -1) {
+        int c = 0;
+        write(exit_fd[1], &c, 1);
+        char msg[] = "\nSignalled ...\n";
+        write(1, msg, sizeof msg - 1);
+    }
 }
 
 static pthread_t tid_tun, tid_tcp;
 static int tid_tun_valid, tid_tcp_valid;
 
 int main(int argc, char *argv[]) {
+    thread_name = "main";
     log_fp = stderr;
     set_logmask(LOG_UPTO(LOG_ERR));
     elog("elog-test");
@@ -176,6 +182,14 @@ int main(int argc, char *argv[]) {
         egoto2(E0, errno, "sigaction(SIGHUP)");
     if (sigaction(SIGINT, &sa, NULL))
         egoto2(E0, errno, "sigaction(SIGINT)");
+    if (sigaction(SIGTERM, &sa, NULL))
+        egoto2(E0, errno, "sigaction(SIGTERM)");
+
+    sigset_t ss_block;
+    sigemptyset(&ss_block);
+    sigaddset(&ss_block, SIGHUP);
+    sigaddset(&ss_block, SIGINT);
+    sigaddset(&ss_block, SIGTERM);
 
     dlog("tun_fd=%d, net_fd=%d\n", tun_fd, net_fd);
 
@@ -209,20 +223,27 @@ int main(int argc, char *argv[]) {
         },
     };
 
+    if (pipe(exit_fd))
+        egoto2(E0, errno, "pipe()");
+
+    sigset_t ss_old;
+    pthread_sigmask(SIG_BLOCK, &ss_block, &ss_old);
+
     struct ios_thread_args iothr_args_tun = {
-        .ios = &ios_tun, .do_exit = &do_exit,
+        .thread_name = "tun2tcp", .ios = &ios_tun, .exit_fd = exit_fd[0],
     };
     if (pthread_create(&tid_tun, NULL, ios_thread, &iothr_args_tun))
         egoto2(E0, errno, "pthread_create()");
     tid_tun_valid = 1;
 
     struct ios_thread_args iothr_args_tcp = {
-        .ios = &ios_tcp, .do_exit = &do_exit,
+        .thread_name = "tcp2tun", .ios = &ios_tcp, .exit_fd = exit_fd[0],
     };
     if (pthread_create(&tid_tcp, NULL, ios_thread, &iothr_args_tcp))
         egoto2(E0, errno, "pthread_create()");
     tid_tcp_valid = 1;
 
+    pthread_sigmask(SIG_SETMASK, &ss_old, NULL);
 
     do {
         int *tun_result, *tcp_result;
@@ -244,12 +265,18 @@ int main(int argc, char *argv[]) {
             dlog("[thread tcp2tun] exit_code = %d\n", *tcp_result);
     } while (0);
 
+    close(exit_fd[0]);
+    close(exit_fd[1]);
     close(tun_fd);
     close(net_fd);
     dlog("EXIT_SUCCESS");
     return 0;
 
 E0: 
+    if (exit_fd[0] != -1)
+        close(exit_fd[0]);
+    if (exit_fd[1] != -1)
+        close(exit_fd[1]);
     if (net_fd != -1)
         close(net_fd);
     if (tun_fd != -1)

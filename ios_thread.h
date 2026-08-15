@@ -5,8 +5,9 @@
 #include "io.h"
 
 struct ios_thread_args {
+    char *thread_name;
     struct ios *ios;
-    volatile _Atomic(int) *do_exit;
+    int exit_fd;
     int exit_code;
 };
 void *ios_thread(void *arg);

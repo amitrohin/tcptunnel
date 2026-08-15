@@ -34,8 +34,9 @@
 
 void *ios_thread(void *arg) {
     struct ios_thread_args *args = arg;
+    thread_name = args->thread_name;
     struct ios *ios = args->ios;
-    volatile _Atomic(int) *do_exit = args->do_exit;
+    int exit_fd = args->exit_fd;
     fd_set rfds, wfds;
     struct timeval tv, *tvp;
     int max, nfd;
@@ -43,6 +44,7 @@ void *ios_thread(void *arg) {
     struct fmemctl tmpfmemctl;
     FILE *tmpfp;
     char tmpbuf[8192];
+    int do_exit = 0;
 
     tmpfp = fmemopen_ex(tmpbuf, sizeof tmpbuf, "w+", &tmpfmemctl);
     if (!tmpfp)
@@ -91,9 +93,12 @@ void *ios_thread(void *arg) {
                 }
             }
         }
-
         if (max == -1)
             break;
+        FD_SET(exit_fd, &rfds);
+        if (max < exit_fd)
+            max = exit_fd;
+
         {
             char const *sep;
             fmemopen_ex_reset(&tmpfmemctl);
@@ -114,9 +119,12 @@ void *ios_thread(void *arg) {
             fprintf(tmpfp, "}, 0, 0)");
             dlog("--> %s", tmpbuf);
         }
+
         tvp = NULL;
-        if (atomic_load(do_exit)) {
-            iod_shutdown(ios->iod[0], SHUT_RD);
+        /* Если находимся в состоянии выхода, будем ждать не более 3-х
+         * секунд, до появления возможности записи.
+         */
+        if (do_exit) {
             tv.tv_sec = 3;
             tv.tv_usec = 0;
             tvp = &tv;
@@ -143,23 +151,27 @@ void *ios_thread(void *arg) {
             dlog("--> %s", tmpbuf);
         }
 
+        if (!nfd) {
+            if (do_exit)
+                break;
+            continue;
+        }
         iod_flags[0] = atomic_load(&ios->iod[0]->flags);
         iod_flags[1] = atomic_load(&ios->iod[1]->flags);
         if (nfd < 0) {
             if (errno == EINTR) {
-                atomic_store(do_exit, 1);
-                for (int k = 0; k < 2; k++)
-                    iod_flags[k] = iod_shutdown(ios->iod[k], SHUT_RD);
+                do_exit = 1;
+                iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
+                iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_RD);
                 continue;
             }
             egoto2(E0, errno, "select()");
         }
-        if (!nfd) {
-            if (atomic_load(do_exit)) {
-                dlog("Таймаут при завершении, выходим принудительно.");
-                break;
-            }
-            continue;
+
+        if (FD_ISSET(exit_fd, &rfds)) {
+            do_exit = 1;
+            iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
+            iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_RD);
         }
 
         /* сначала выталкиваем все данные, которые есть в ios->iob */
@@ -180,15 +192,15 @@ void *ios_thread(void *arg) {
                     if (errno == EAGAIN)
                         break;
                     if (errno == EINTR) {
-                        atomic_store(do_exit, 1);
-                        for (int k = 0; k < 2; k++)
-                            iod_flags[k] = iod_shutdown(ios->iod[k], SHUT_RD);
+                        do_exit = 1;
+                        iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
+                        iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_RD);
                         iob_free_head(&ios->iob);
                         break;
                     }
                     if (errno == EPIPE) {
-                        iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_WR);
                         iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
+                        iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_WR);
                         iob_free_all(&ios->iob);
                         break;    
                     }
@@ -200,7 +212,7 @@ void *ios_thread(void *arg) {
                      * закрываем второй конец соединения.
                      */
                     assert(!p);
-                    if (!(ios->iod[0]->flags & IOD_R))
+                    if (!(iod_flags[0] & IOD_R))
                         iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_WR);
                     break;
                 }
@@ -233,9 +245,9 @@ void *ios_thread(void *arg) {
                         break;
                     }
                     if (errno == EINTR) {
-                        atomic_store(do_exit, 1);
-                        for (int k = 0; k < 2; k++)
-                            iod_flags[k] = iod_shutdown(ios->iod[k], SHUT_RD);
+                        do_exit = 1;
+                        iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
+                        iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_RD);
                         if (p)
                             iob_free_tail(&ios->iob);
                         break;

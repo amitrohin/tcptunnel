@@ -29,12 +29,14 @@ extern FILE *log_fp;            /* файл для записи логов */
 
 #define set_logmask(m)          ({ log_primask = (m); })
 
+extern __thread char *thread_name;
+
 #define log_(errno_, priority, msgfmt, ...) \
     do { \
         if (log_fp && (log_primask & LOG_MASK(priority))) { \
             int errno_ = errno; \
-            fprintf(log_fp, "%s(),%d: " msgfmt "\n", \
-                __func__, __LINE__, ##__VA_ARGS__); \
+            fprintf(log_fp, "[%s] %s(),%d: " msgfmt "\n", \
+                thread_name, __func__, __LINE__, ##__VA_ARGS__); \
             errno = errno_; \
         } \
     } while (0) 
