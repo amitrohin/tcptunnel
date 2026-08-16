@@ -1,5 +1,6 @@
 // vi: ts=4:sts=4:sw=4:et:noai:nosi:nu:syn=off
 
+#define _GNU_SOURCE 1
 #include <unistd.h>
 #include <fcntl.h>
 #include <assert.h>
