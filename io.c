@@ -68,11 +68,10 @@ void iob_dump(struct iob *iob, int l, char const *sfx) {
 }
 
 void iod_dump(struct iod *iod, int l, char const *sfx) {
-    int iod_flags = atomic_load(&iod->flags);
     dprintf("{iod_type = %s(%d), fd=%d, flags=%d {",
-        iod_strtype(iod->type), iod->type, iod->fd, iod_flags);
+        iod_strtype(iod->type), iod->type, iod->fd, iod->flags);
     int append = 0;
-    if (iod_flags & IOD_R) {
+    if (iod->flags & IOD_R) {
         dprintf("%sIOD_R(%d)", append ? "|" : "", IOD_R);
         append = 1;
     }
@@ -213,7 +212,7 @@ int iod_read(struct iod *restrict iod, char *restrict buf, int n) {
         errno = ENOSPC;
     } else {
         br = 0;
-        if (atomic_load(&iod->flags) & IOD_R)
+        if (iod->flags & IOD_R)
             br = read(iod->fd, buf, (size_t)n);
     }
     return br;
@@ -234,7 +233,7 @@ int iod_readv(struct iod *restrict iod, struct iovec *restrict iov, int niov) {
         errno = ENOSPC;
     } else {
         br = 0;
-        if (atomic_load(&iod->flags) & IOD_R)
+        if (iod->flags & IOD_R)
             br = readv(iod->fd, iov, niov);
     }
     return br;
@@ -244,7 +243,7 @@ int iod_write(struct iod *restrict iod, char const *restrict buf, int n) {
     int bw;
 
     assert(iod->fd != -1);
-    if (atomic_load(&iod->flags) & IOD_W)
+    if (iod->flags & IOD_W)
         bw = write(iod->fd, buf, n);
     else {
         bw = -1;
@@ -257,7 +256,7 @@ int iod_writev(struct iod *restrict iod, struct iovec const *restrict iov, int n
     int bw;
 
     assert(iod->fd != -1);
-    if (atomic_load(&iod->flags) & IOD_W)
+    if (iod->flags & IOD_W)
         bw = writev(iod->fd, iov, niov);
     else {
         bw = -1;
@@ -267,25 +266,30 @@ int iod_writev(struct iod *restrict iod, struct iovec const *restrict iov, int n
 }
 
 int iod_shutdown(struct iod *iod, int how) {
-    int mask, flags;
+    char *how_s;
+    int mask;
     assert(iod->fd != -1);
     switch (how) {
         case SHUT_RD:
             mask = IOD_R;
+            how_s = "SHUT_RD";
             break;
         case SHUT_WR:
             mask = IOD_W;
+            how_s = "SHUT_WR";
             break;
         case SHUT_RDWR:
             mask = IOD_R|IOD_W;
+            how_s = "SHUT_RDWR";
             break;
         default:
             abort();
     }
-    flags = atomic_fetch_and(&iod->flags, ~mask);
-    if (iod->type == IOD_TCP && flags & mask)
+    if ((iod->type == IOD_TCP) && (iod->flags & mask))
         shutdown(iod->fd, how);
-    return flags & ~mask;
+    iod->flags &= ~mask;
+    dlog("fd: %d, how: %s(%d)", iod->fd, how_s, how);
+    return iod->flags;
 }
 
 /* Чтение из ios->iod[0] в указанный буфер для фрейма.

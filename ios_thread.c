@@ -33,14 +33,14 @@
 #include "ios_thread.h"
 
 void *ios_thread(void *arg) {
-    struct ios_thread_args *args = arg;
+    struct ios_thread_arg *args = arg;
     thread_name = args->thread_name;
     struct ios *ios = args->ios;
-    int exit_fd = args->exit_fd;
+    struct exit_ev *exit_ev = args->exit_ev;
+    int exit_fd = exit_ev_fd(exit_ev);
     fd_set rfds, wfds;
     struct timeval tv, *tvp;
     int max, nfd;
-    int iod_flags[2];
     struct fmemctl tmpfmemctl;
     FILE *tmpfp;
     char tmpbuf[8192];
@@ -57,10 +57,7 @@ void *ios_thread(void *arg) {
         FD_ZERO(&wfds);
         ios_dump(ios, 0, "\n");
 
-        iod_flags[0] = atomic_load(&ios->iod[0]->flags);
-        iod_flags[1] = atomic_load(&ios->iod[1]->flags);
-
-        if ((iod_flags[0] & IOD_R) && (iod_flags[1] & IOD_W)) {
+        if ((ios->iod[0]->flags & IOD_R) && (ios->iod[1]->flags & IOD_W)) {
             if (!(ios->iob.flags & IOB_NOFREEMEM)) {
                 /* [!] есть место в ios->iob, чтобы принять пакет */
                 FD_SET(ios->iod[0]->fd, &rfds);
@@ -68,7 +65,7 @@ void *ios_thread(void *arg) {
                     max = ios->iod[0]->fd;
             }
         }
-        if (iod_flags[1] & IOD_W) {
+        if (ios->iod[1]->flags & IOD_W) {
             if (ios->iob.iofrq_len) {
                 struct iofr *p = TAILQ_FIRST(&ios->iob.iofrq);
                 assert(p);
@@ -93,11 +90,19 @@ void *ios_thread(void *arg) {
                 }
             }
         }
-        if (max == -1)
+        if (max == -1) {
+            exit_ev_set(exit_ev);
             break;
-        FD_SET(exit_fd, &rfds);
-        if (max < exit_fd)
-            max = exit_fd;
+        }
+        if (!do_exit) {
+            if (exit_ev_signalled(exit_ev))
+                do_exit = 1;
+            else {
+                FD_SET(exit_fd, &rfds);
+                if (max < exit_fd)
+                    max = exit_fd;
+            }
+        }
 
         {
             char const *sep;
@@ -156,22 +161,22 @@ void *ios_thread(void *arg) {
                 break;
             continue;
         }
-        iod_flags[0] = atomic_load(&ios->iod[0]->flags);
-        iod_flags[1] = atomic_load(&ios->iod[1]->flags);
         if (nfd < 0) {
-            if (errno == EINTR) {
+            if (!do_exit) {
                 do_exit = 1;
-                iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
-                iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_RD);
+                exit_ev_set(exit_ev);
+            }
+            if (errno == EINTR) {
+                iod_shutdown(ios->iod[0], SHUT_RD);
                 continue;
             }
             egoto2(E0, errno, "select()");
         }
 
         if (FD_ISSET(exit_fd, &rfds)) {
+            assert(exit_ev_signaled(exit_ev));
             do_exit = 1;
-            iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
-            iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_RD);
+            iod_shutdown(ios->iod[0], SHUT_RD);
         }
 
         /* сначала выталкиваем все данные, которые есть в ios->iob */
@@ -191,16 +196,18 @@ void *ios_thread(void *arg) {
                 if (bw < 0) {
                     if (errno == EAGAIN)
                         break;
-                    if (errno == EINTR) {
+                    if (!do_exit) {
+                        exit_ev_set(exit_ev);
                         do_exit = 1;
-                        iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
-                        iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_RD);
+                    }
+                    if (errno == EINTR) {
+                        iod_shutdown(ios->iod[0], SHUT_RD);
                         iob_free_head(&ios->iob);
                         break;
                     }
                     if (errno == EPIPE) {
-                        iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
-                        iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_WR);
+                        iod_shutdown(ios->iod[0], SHUT_RD);
+                        iod_shutdown(ios->iod[1], SHUT_WR);
                         iob_free_all(&ios->iob);
                         break;    
                     }
@@ -208,12 +215,15 @@ void *ios_thread(void *arg) {
                     egoto2(E0, errno, "ios_write(): -> %d", ios->iod[1]->fd);
                 }
                 if (!bw) {
-                    /* нет данных для отправки и читающая сторона закрыта -
-                     * закрываем второй конец соединения.
-                     */
+                    /* [!] нет данных для отправки */
                     assert(!p);
-                    if (!(iod_flags[0] & IOD_R))
-                        iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_WR);
+                    if (!(ios->iod[0]->flags & IOD_R)) {
+                        iod_shutdown(ios->iod[1], SHUT_WR);
+                        if (!do_exit) {
+                            exit_ev_set(exit_ev);
+                            do_exit = 1;
+                        }
+                    }
                     break;
                 }
                 assert(p);
@@ -239,27 +249,23 @@ void *ios_thread(void *arg) {
                     if (errno == EAGAIN)
                         break;
                     if (errno == ENOSPC) {
+                        /* [!] в ios->iob нет места */
                         assert(!p);
                         assert(ios->iob.flags & IOB_NOFREEMEM);
                         assert(ios->iob.iofrq_len > 0);
                         break;
                     }
-                    if (errno == EINTR) {
-                        do_exit = 1;
-                        iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
-                        iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_RD);
-                        if (p)
-                            iob_free_tail(&ios->iob);
-                        break;
-                    }
-                    iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
+                    iod_shutdown(ios->iod[0], SHUT_RD);
                     if (p)
                         iob_free_tail(&ios->iob);
+                    if (!do_exit) {
+                        exit_ev_set(exit_ev);
+                        do_exit = 1;
+                    }
                     break;
                 } 
                 if (!br) {
-                    iod_flags[0] = iod_shutdown(ios->iod[0], SHUT_RD);
-                    iod_flags[1] = iod_shutdown(ios->iod[1], SHUT_RD);
+                    iod_shutdown(ios->iod[0], SHUT_RD);
                     if (p) {
                         switch (p->iofr_state) {
                             case IOFR_NEW:
@@ -276,6 +282,10 @@ void *ios_thread(void *arg) {
                             case IOFR_N:
                                 abort();
                         }
+                    }
+                    if (!do_exit) {
+                        exit_ev_set(exit_ev);
+                        do_exit = 1;
                     }
                     break;
                 }

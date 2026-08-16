@@ -3,11 +3,12 @@
 #define __IOS_THREAD_H__
 
 #include "io.h"
+#include "exit_ev.h"
 
-struct ios_thread_args {
+struct ios_thread_arg {
     char *thread_name;
     struct ios *ios;
-    int exit_fd;
+    struct exit_ev *exit_ev;
     int exit_code;
 };
 void *ios_thread(void *arg);

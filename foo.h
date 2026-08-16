@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <syslog.h>
+#include <string.h>
+#include <errno.h>
 
 /* stringify without expanding x */
 #define FOO_STRING(x)           #x  

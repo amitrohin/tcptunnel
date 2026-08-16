@@ -62,7 +62,7 @@
 OSNAME := $(shell uname -s | tr '[:upper:]' '[:lower:]')
 
 PROG := tcptunnel
-SRCS := foo.c io.c tuntap.c ios_thread.c
+SRCS := foo.c io.c tuntap.c exit_ev.c ios_thread.c
 ifeq ($(OSNAME),linux)
     SRCS += tuntap_linux.c
 else ifeq ($(OSNAME),freebsd)
@@ -72,7 +72,7 @@ else
 endif
 SRCS += main.c
 
-CFLAGS := -g -march=native -O -pipe
+CFLAGS := -g -march=native -O0 -pipe
 CFLAGS += -Wall
 #CFLAGS += -Wextra
 #CFLAGS += -Werror

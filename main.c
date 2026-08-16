@@ -30,6 +30,7 @@
 #include "foo.h"
 #include "tuntap.h"
 #include "io.h"
+#include "exit_ev.h"
 #include "ios_thread.h"
 
 static char const *progname, *hostname;
@@ -40,10 +41,6 @@ static int setnonblock(int fd, int nonblock);
 
 static char const optstring[] = "dhsw:";
 static int server;
-
-static struct fmemctl tmpfmemctl;
-static FILE *tmpfp;
-static char tmpbuf[8192];
 
 static int tun_fd = -1;
 static int tun_ifno = -1;
@@ -60,24 +57,15 @@ static __attribute__((noreturn)) void usage(int exitcode) {
     exit(exitcode);
 }
 
-static int exit_fd[2] = {-1, -1};
+static struct exit_ev exit_ev = EXIT_EV_PREINITIALIZER;
 static void sigexit_handler(int signo) {
-    if (exit_fd[1] != -1) {
-        int c = 0;
-        write(exit_fd[1], &c, 1);
-        char msg[] = "\nSignalled ...\n";
-        write(1, msg, sizeof msg - 1);
-    }
+    exit_ev_set(&exit_ev);
 }
-
-static pthread_t tid_tun, tid_tcp;
-static int tid_tun_valid, tid_tcp_valid;
 
 int main(int argc, char *argv[]) {
     thread_name = "main";
     log_fp = stderr;
     set_logmask(LOG_UPTO(LOG_ERR));
-    elog("elog-test");
 
     progname = strrchr(argv[0], '/');
     if (!progname)
@@ -99,7 +87,6 @@ int main(int argc, char *argv[]) {
         switch (c) {
             case 'd':
                 set_logmask(LOG_UPTO(LOG_DEBUG));
-                dlog("dlog-test");
                 break;
             case 'h':
                 usage(0);
@@ -122,10 +109,6 @@ int main(int argc, char *argv[]) {
     if (argc != 1)
         usage(1);
 
-    tmpfp = fmemopen_ex(tmpbuf, sizeof tmpbuf, "w+", &tmpfmemctl);
-    if (!tmpfp)
-        egoto2(E0, errno, "fmemopen()");
-
     tun_fd = tuntap_open(tun_ifno, TUNTAP_MODE_ETHERNET, tun_ifname,
         sizeof tun_ifname);
     sa.sin_family = AF_INET;
@@ -147,6 +130,9 @@ int main(int argc, char *argv[]) {
         egoto2(E0, errno, "socket()");
     salen = sizeof sa;
     if (server) {
+        int optval = 1;
+        if (setsockopt(net_fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof optval))
+            egoto2(E0, errno, "setsockopt(): SO_REUSEADDR");
         if (bind(net_fd, (struct sockaddr *)&sa, salen))
             egoto2(E0, errno, "bind({%s:%d})", addr, port);
         if (listen(net_fd, 5))
@@ -170,6 +156,10 @@ int main(int argc, char *argv[]) {
         goto E0;
     if (setnonblock(tun_fd, 1))
         goto E0;
+    dlog("tun_fd=%d, net_fd=%d\n", tun_fd, net_fd);
+
+    exit_ev_init(&exit_ev);
+
     /* [!] EPIPE ещё и прилетает как SIGPIPE, который по умолчанию завершает
      * процесс. Не надо нам сигналов. */
     signal(SIGPIPE, SIG_IGN);
@@ -185,106 +175,115 @@ int main(int argc, char *argv[]) {
     if (sigaction(SIGTERM, &sa, NULL))
         egoto2(E0, errno, "sigaction(SIGTERM)");
 
-    sigset_t ss_block;
+    sigset_t ss_old, ss_block;
     sigemptyset(&ss_block);
     sigaddset(&ss_block, SIGHUP);
     sigaddset(&ss_block, SIGINT);
     sigaddset(&ss_block, SIGTERM);
 
-    dlog("tun_fd=%d, net_fd=%d\n", tun_fd, net_fd);
+#define IOS_THREAD_DATA_INITIALIZER( \
+        var, name, exit_event, src_type, src_fd, dst_type, dst_fd \
+    ) { \
+        .iod = { \
+            {.type = src_type, .fd = src_fd, .flags = IOD_R}, \
+            {.type = dst_type, .fd = dst_fd, .flags = IOD_W}, \
+        }, \
+        .ios = { \
+            .iod = { \
+                &var.iod[0], \
+                &var.iod[1], \
+            }, \
+            .iob = { \
+                .iofrq = TAILQ_HEAD_INITIALIZER(var.ios.iob.iofrq), \
+                .iofrq_len = 0, \
+                .flags = 0, \
+                .mem = {0}, \
+            }, \
+        }, \
+        .arg = { \
+            .thread_name = name, \
+            .ios = &var.ios, \
+            .exit_ev = exit_event, \
+        }, \
+    }
 
-
-    _Alignas(64) struct iod iod_tun = {
-        .type = IOD_TUN,
-        .fd = tun_fd,
-        .flags = IOD_R|IOD_W,
-    };
-    _Alignas(64) struct iod iod_tcp = {
-        .type = IOD_TCP,
-        .fd = net_fd,
-        .flags = IOD_R|IOD_W,
-    };
-    _Alignas(64) struct ios ios_tun = {
-        .iod = {&iod_tun, &iod_tcp},
-        .iob = {
-            .iofrq = TAILQ_HEAD_INITIALIZER(ios_tun.iob.iofrq),
-            .iofrq_len = 0,
-            .flags = 0,
-            .mem = {0},
-        },
-    };
-    _Alignas(64) struct ios ios_tcp = {
-        .iod = {&iod_tcp, &iod_tun},
-        .iob = {
-            .iofrq = TAILQ_HEAD_INITIALIZER(ios_tcp.iob.iofrq),
-            .iofrq_len = 0,
-            .flags = 0,
-            .mem = {0},
-        },
-    };
-
-    if (pipe(exit_fd))
-        egoto2(E0, errno, "pipe()");
-
-    sigset_t ss_old;
-    pthread_sigmask(SIG_BLOCK, &ss_block, &ss_old);
-
-    struct ios_thread_args iothr_args_tun = {
-        .thread_name = "tun2tcp", .ios = &ios_tun, .exit_fd = exit_fd[0],
-    };
-    if (pthread_create(&tid_tun, NULL, ios_thread, &iothr_args_tun))
-        egoto2(E0, errno, "pthread_create()");
-    tid_tun_valid = 1;
-
-    struct ios_thread_args iothr_args_tcp = {
-        .thread_name = "tcp2tun", .ios = &ios_tcp, .exit_fd = exit_fd[0],
-    };
-    if (pthread_create(&tid_tcp, NULL, ios_thread, &iothr_args_tcp))
-        egoto2(E0, errno, "pthread_create()");
-    tid_tcp_valid = 1;
-
-    pthread_sigmask(SIG_SETMASK, &ss_old, NULL);
+    _Alignas(64) struct {
+        struct iod iod[2];
+        struct ios ios;
+        struct ios_thread_arg arg;
+    }
+    tun2tcp = IOS_THREAD_DATA_INITIALIZER(
+        tun2tcp, "tun2tcp", &exit_ev, IOD_TUN, tun_fd, IOD_TCP, net_fd
+    ), 
+    tcp2tun = IOS_THREAD_DATA_INITIALIZER(
+        tcp2tun, "tcp2tun", &exit_ev, IOD_TCP, net_fd, IOD_TUN, tun_fd
+    );
 
     do {
-        int *tun_result, *tcp_result;
+        __label__ E1;
+        struct {
+            pthread_t tid;
+            void *(*func)(void *arg);
+            void *arg;
+#define TF_TID_VALID    1
+#define TF_RESULT_VALID 2
+            int flags;
+            int exit_code;
+        } threads[] = {
+            {.func = ios_thread, .arg = &tun2tcp.arg, .flags = 0, .exit_code = -1},
+            {.func = ios_thread, .arg = &tcp2tun.arg, .flags = 0, .exit_code = -1},
+        };
 
-        if (pthread_join(tid_tun, (void **)&tun_result))
-            egoto2(E0, errno, "pthread_join()");
-        tid_tun_valid = 0;
-        if (pthread_join(tid_tcp, (void **)&tcp_result))
-            egoto2(E0, errno, "pthread_join()");
-        tid_tcp_valid = 0;
+        pthread_sigmask(SIG_BLOCK, &ss_block, &ss_old);
 
-        if (tun_result == PTHREAD_CANCELED)
-            dlog("[thread tun2tcp] cancelled\n");
-        else
-            dlog("[thread tun2tcp] exit_code = %d\n", *tun_result);
-        if (tcp_result == PTHREAD_CANCELED)
-            dlog("[thread tcp2tun] cancelled\n");
-        else
-            dlog("[thread tcp2tun] exit_code = %d\n", *tcp_result);
+        for (int i = 0; i < sizeof threads/sizeof threads[0]; i++) {
+            int erno = pthread_create(&threads[i].tid, NULL, threads[i].func, threads[i].arg);
+            if (erno)
+                egoto2(E1, erno, "pthread_create()");
+            threads[i].flags |= TF_TID_VALID;
+        }
+
+        pthread_sigmask(SIG_SETMASK, &ss_old, NULL);
+
+        for (int i = 0; i < sizeof threads/sizeof threads[0]; i++) {
+            void *result = NULL;
+            int erno = pthread_join(threads[i].tid, &result);
+            if (erno)
+                egoto2(E1, erno, "pthread_join()");
+            threads[i].flags &= ~TF_TID_VALID;
+            if (result == PTHREAD_CANCELED)
+                dlog("thread %d canceled", i);
+            else {
+                threads[i].exit_code = *(int *)result;
+                threads[i].flags |= TF_RESULT_VALID;
+                dlog("thread %d exit_code = %d\n", i, threads[i].exit_code);
+            }
+        }
+        break;
+
+    E1: pthread_sigmask(SIG_SETMASK, &ss_old, NULL);
+        exit_ev_set(&exit_ev);
+        for (int i = 0; i < sizeof threads/sizeof threads[0]; i++) {
+            if (!(threads[i].flags & TF_TID_VALID))
+                continue;
+            int erno = pthread_join(threads[i].tid, NULL);
+            if (erno)
+                log(LOG_WARNING, "pthread_join(): %s", strerror(erno));
+        }
+        goto E0;
     } while (0);
 
-    close(exit_fd[0]);
-    close(exit_fd[1]);
+    exit_ev_fini(&exit_ev);
     close(tun_fd);
     close(net_fd);
     dlog("EXIT_SUCCESS");
     return 0;
 
-E0: 
-    if (exit_fd[0] != -1)
-        close(exit_fd[0]);
-    if (exit_fd[1] != -1)
-        close(exit_fd[1]);
+E0: exit_ev_fini(&exit_ev);
     if (net_fd != -1)
         close(net_fd);
     if (tun_fd != -1)
         close(tun_fd);
-    if (tid_tun_valid)
-        pthread_join(tid_tun, NULL);
-    if (tid_tcp_valid)
-        pthread_join(tid_tcp, NULL);
     dlog("EXIT_FAILURE");
     return 1;
 }
